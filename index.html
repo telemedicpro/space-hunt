@@ -1,0 +1,1622 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#050214">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%2307031a'/%3E%3Cpath d='M32 6l6.5 19.5L58 32l-19.5 6.5L32 58l-6.5-19.5L6 32l19.5-6.5z' fill='%236ff7ff'/%3E%3Ccircle cx='32' cy='32' r='4' fill='%23ffffff'/%3E%3C/svg%3E">
+<title>Космическая охота</title>
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; background: #050214; overflow: hidden; }
+  body { position: fixed; inset: 0; overscroll-behavior: none; }
+  canvas {
+    display: block; width: 100vw; height: 100vh;
+    touch-action: none; user-select: none; -webkit-user-select: none;
+    -webkit-tap-highlight-color: transparent; outline: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="game" aria-label="Космическая охота — неоновая аркада: собирай звёзды и уворачивайся от астероидов"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  // ======================================================================
+  //  БАЗА
+  // ======================================================================
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  const TAU = Math.PI * 2;
+  const FONT = '"Segoe UI", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif';
+
+  let W = 0, H = 0, DPR = 1;
+  let bgGrad = null, vignette = null, hitVig = null;
+
+  const rand = (a, b) => a + Math.random() * (b - a);
+  const randInt = (a, b) => Math.floor(a + Math.random() * (b - a + 1));
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+  const lerp = (a, b, k) => a + (b - a) * k;
+  const dist2 = (ax, ay, bx, by) => { const dx = ax - bx, dy = ay - by; return dx * dx + dy * dy; };
+  const pick = arr => arr[Math.floor(Math.random() * arr.length)];
+
+  function roundRect(c, x, y, w, h, r){
+    r = Math.max(0, Math.min(r, w / 2, h / 2));
+    c.beginPath();
+    c.moveTo(x + r, y);
+    c.arcTo(x + w, y, x + w, y + h, r);
+    c.arcTo(x + w, y + h, x, y + h, r);
+    c.arcTo(x, y + h, x, y, r);
+    c.arcTo(x, y, x + w, y, r);
+    c.closePath();
+  }
+
+  // Текст с трекингом (равномерной разрядкой). cx — точка привязки.
+  function drawTracked(text, cx, y, tracking, align){
+    align = align || 'center';
+    const chars = Array.from(text);
+    const widths = chars.map(ch => ctx.measureText(ch).width);
+    let total = tracking * Math.max(0, chars.length - 1);
+    for (const w of widths) total += w;
+    let cur = align === 'center' ? cx - total / 2 : align === 'right' ? cx - total : cx;
+    const prev = ctx.textAlign;
+    ctx.textAlign = 'left';
+    for (let i = 0; i < chars.length; i++){
+      ctx.fillText(chars[i], cur, y);
+      cur += widths[i] + tracking;
+    }
+    ctx.textAlign = prev;
+    return total;
+  }
+
+  // ======================================================================
+  //  РЕКОРД И ЗВУК
+  // ======================================================================
+  const BEST_KEY = 'spaceHunt.best60.v1';
+  const MUTE_KEY = 'spaceHunt.muted.v1';
+
+  function loadBest(){
+    try { const v = parseFloat(localStorage.getItem(BEST_KEY)); return isFinite(v) && v > 0 ? Math.floor(v) : 0; } catch (e) { return 0; }
+  }
+  function saveBest(v){ try { localStorage.setItem(BEST_KEY, String(v)); } catch (e) {} }
+
+  let best = loadBest();
+  let muted = false;
+  try { muted = localStorage.getItem(MUTE_KEY) === '1'; } catch (e) {}
+
+  let actx = null, master = null;
+  const MASTER_VOL = 0.34;
+
+  function ensureAudio(){
+    if (!actx){
+      try {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return;
+        actx = new AC();
+        master = actx.createGain();
+        master.gain.value = muted ? 0 : MASTER_VOL;
+        master.connect(actx.destination);
+      } catch (e) { actx = null; return; }
+    }
+    if (actx.state === 'suspended') actx.resume().catch(() => {});
+  }
+
+  function toggleMute(){
+    muted = !muted;
+    if (master) master.gain.value = muted ? 0 : MASTER_VOL;
+    try { localStorage.setItem(MUTE_KEY, muted ? '1' : '0'); } catch (e) {}
+  }
+
+  function tone(freq, freq2, dur, type, gain, delay){
+    if (!actx) return;
+    try {
+      const t0 = actx.currentTime + (delay || 0);
+      const o = actx.createOscillator();
+      const g = actx.createGain();
+      o.type = type || 'sine';
+      o.frequency.setValueAtTime(freq, t0);
+      if (freq2 && freq2 !== freq) o.frequency.exponentialRampToValueAtTime(Math.max(20, freq2), t0 + dur);
+      g.gain.setValueAtTime(0.0001, t0);
+      g.gain.exponentialRampToValueAtTime(Math.max(0.0002, gain), t0 + 0.012);
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+      o.connect(g); g.connect(master);
+      o.start(t0); o.stop(t0 + dur + 0.03);
+    } catch (e) {}
+  }
+
+  function noiseBurst(dur, gain, cutoff){
+    if (!actx) return;
+    try {
+      const len = Math.max(1, Math.floor(actx.sampleRate * dur));
+      const buf = actx.createBuffer(1, len, actx.sampleRate);
+      const data = buf.getChannelData(0);
+      for (let i = 0; i < len; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / len);
+      const src = actx.createBufferSource(); src.buffer = buf;
+      const f = actx.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = cutoff || 900;
+      const g = actx.createGain(); g.gain.value = gain || 0.4;
+      g.gain.exponentialRampToValueAtTime(0.0001, actx.currentTime + dur);
+      src.connect(f); f.connect(g); g.connect(master);
+      src.start();
+    } catch (e) {}
+  }
+
+  function sfxStart(){ tone(392, 784, 0.14, 'triangle', 0.35); tone(587, 1175, 0.2, 'triangle', 0.3, 0.1); }
+  function sfxCollect(c, gold){
+    if (gold){
+      tone(784, 784, 0.09, 'triangle', 0.4);
+      tone(1175, 1175, 0.1, 'triangle', 0.34, 0.07);
+      tone(1568, 1568, 0.22, 'triangle', 0.32, 0.14);
+    } else {
+      const k = Math.min(Math.max(c - 1, 0), 12);
+      const f = 587 * Math.pow(1.0595, k);
+      tone(f, f * 1.6, 0.11, 'triangle', 0.36);
+      tone(f * 2, f * 2, 0.07, 'sine', 0.11, 0.02);
+    }
+  }
+  function sfxHit(){ tone(190, 55, 0.34, 'sawtooth', 0.42); noiseBurst(0.3, 0.45, 900); }
+  function sfxDead(){ tone(220, 45, 0.9, 'sawtooth', 0.45); noiseBurst(0.6, 0.5, 700); tone(110, 40, 1.1, 'triangle', 0.32, 0.1); }
+  function sfxTimeUp(){ tone(784, 784, 0.16, 'triangle', 0.35); tone(587, 587, 0.24, 'triangle', 0.32, 0.16); }
+  function sfxRecord(){ [523.25, 659.25, 783.99, 1046.5, 1318.5].forEach((f, i) => tone(f, f, 0.22, 'triangle', 0.32, i * 0.09)); }
+  function sfxTick(sec){ const f = sec <= 3 ? 1250 : 950; tone(f, f, 0.05, 'square', 0.08); }
+
+  // ======================================================================
+  //  СОСТОЯНИЕ
+  // ======================================================================
+  const ROUND_TIME = 60;
+  const COMBO_WINDOW = 2.4;
+  const MAX_LIVES = 3;
+  const MAX_MULT = 5;
+  const ACCEL = 2300, DRAG = 5.2, MAXV = 520;
+
+  const STATE = { MENU: 'menu', PLAYING: 'playing', OVER: 'over' };
+
+  let state = STATE.MENU;
+  let paused = false;
+  let timeLeft = ROUND_TIME, score = 0, lives = MAX_LIVES, elapsed = 0;
+  let combo = 0, comboTimer = 0, maxCombo = 0, starsCollected = 0;
+  let newRecord = false, endReason = '', overTimer = 0;
+  let lastTickSecond = 61;
+
+  let ship = null;
+  let starsArr = [], asteroids = [], particles = [], popups = [], rings = [];
+  let spawnAstTimer = 1.1, spawnStarTimer = 0.4;
+  let shake = 0, flash = 0;
+
+  let bgStars = [], attractAsteroids = [], attractStars = [];
+  const uiButtons = [];
+
+  const keys = new Set();
+  const pointer = { active: false, x: 0, y: 0 };
+
+  const isTouch = (() => {
+    try {
+      return (window.matchMedia && window.matchMedia('(pointer: coarse)').matches) ||
+             (navigator.maxTouchPoints > 0 && 'ontouchstart' in window);
+    } catch (e) { return false; }
+  })();
+
+  // ======================================================================
+  //  ФОН И ДЕКОРАЦИИ
+  // ======================================================================
+  function makeBackdrop(){
+    bgStars = [];
+    const count = clamp(Math.round((W * H) / 5200), 90, 420);
+    for (let i = 0; i < count; i++){
+      const big = Math.random() < 0.22;
+      bgStars.push({
+        x: Math.random() * W, y: Math.random() * H,
+        r: big ? rand(1.1, 2.0) : rand(0.45, 1.05),
+        a: big ? rand(0.55, 0.95) : rand(0.25, 0.7),
+        tw: Math.random() * TAU,
+        tws: rand(0.8, 2.2),
+        depth: big ? rand(0.4, 0.7) : rand(0.1, 0.35),
+        tint: Math.random() < 0.28
+      });
+    }
+  }
+
+  function asteroidShape(r){
+    const n = randInt(8, 12);
+    const pts = [];
+    for (let i = 0; i < n; i++){
+      const a = (i / n) * TAU + rand(-0.13, 0.13);
+      const rr = r * rand(0.74, 1.0);
+      pts.push({ x: Math.cos(a) * rr, y: Math.sin(a) * rr });
+    }
+    return pts;
+  }
+
+  function makeAttract(){
+    attractAsteroids = [];
+    const n = clamp(Math.round((W * H) / 140000), 3, 9);
+    for (let i = 0; i < n; i++){
+      const r = rand(12, 46);
+      const a = rand(0, TAU), sp = rand(14, 46);
+      attractAsteroids.push({
+        x: rand(0, W), y: rand(0, H),
+        vx: Math.cos(a) * sp, vy: Math.sin(a) * sp,
+        r, angle: rand(0, TAU), spin: rand(-0.5, 0.5),
+        pts: asteroidShape(r), alpha: rand(0.3, 0.62)
+      });
+    }
+    attractStars = [];
+    const ns = clamp(Math.round((W * H) / 100000), 4, 12);
+    for (let i = 0; i < ns; i++){
+      attractStars.push({
+        x: rand(30, Math.max(40, W - 30)), y: rand(70, Math.max(80, H - 50)),
+        r: rand(6, 13), rot: rand(0, TAU), spin: rand(-0.7, 0.7),
+        pulse: rand(0, TAU), gold: Math.random() < 0.25, alpha: rand(0.55, 0.9)
+      });
+    }
+  }
+
+  function updateAttract(dt){
+    for (const a of attractAsteroids){
+      a.x += a.vx * dt; a.y += a.vy * dt; a.angle += a.spin * dt;
+      if (a.x < -70) a.x = W + 70; else if (a.x > W + 70) a.x = -70;
+      if (a.y < -70) a.y = H + 70; else if (a.y > H + 70) a.y = -70;
+    }
+  }
+
+  function drawBackground(t){
+    ctx.fillStyle = bgGrad || '#06031a';
+    ctx.fillRect(0, 0, W, H);
+
+    const R = Math.max(W, H);
+    nebula(W * 0.2 + Math.sin(t * 0.07) * W * 0.05, H * 0.26 + Math.cos(t * 0.05) * H * 0.04, R * 0.58, '118,72,255', 0.30);
+    nebula(W * 0.82 + Math.cos(t * 0.06) * W * 0.04, H * 0.32 + Math.sin(t * 0.08) * H * 0.04, R * 0.5, '0,190,255', 0.15);
+    nebula(W * 0.52 + Math.sin(t * 0.04 + 1.3) * W * 0.09, H * 0.92, R * 0.62, '255,58,178', 0.14);
+
+    for (const s of bgStars){
+      const a = s.a * (0.62 + 0.38 * Math.sin(t * s.tws + s.tw));
+      if (a <= 0.02) continue;
+      ctx.globalAlpha = a;
+      ctx.fillStyle = s.tint ? '#9fdcff' : '#e6ecff';
+      ctx.beginPath();
+      ctx.arc(s.x, s.y, s.r, 0, TAU);
+      ctx.fill();
+      if (s.r > 1.55){
+        ctx.globalAlpha = a * 0.5;
+        ctx.fillRect(s.x - s.r * 3.2, s.y - 0.4, s.r * 6.4, 0.8);
+        ctx.fillRect(s.x - 0.4, s.y - s.r * 3.2, 0.8, s.r * 6.4);
+      }
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function nebula(x, y, r, rgb, a){
+    const g = ctx.createRadialGradient(x, y, 0, x, y, r);
+    g.addColorStop(0, `rgba(${rgb},${a})`);
+    g.addColorStop(0.45, `rgba(${rgb},${a * 0.42})`);
+    g.addColorStop(1, `rgba(${rgb},0)`);
+    ctx.fillStyle = g;
+    ctx.fillRect(x - r, y - r, r * 2, r * 2);
+  }
+
+  // ======================================================================
+  //  ЧАСТИЦЫ, КОЛЬЦА, ВСПЛЫВАЮЩИЕ НАДПИСИ
+  // ======================================================================
+  function addRing(x, y, r0, r1, rgb, life, width){
+    rings.push({ x, y, r0, r1, rgb, life, max: life, width: width || 2 });
+    if (rings.length > 40) rings.shift();
+  }
+
+  function updateRings(dt){
+    for (let i = rings.length - 1; i >= 0; i--){
+      rings[i].life -= dt;
+      if (rings[i].life <= 0) rings.splice(i, 1);
+    }
+  }
+
+  function drawRings(){
+    if (!rings.length) return;
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    for (const r of rings){
+      const k = Math.max(0, r.life / r.max);
+      const rad = lerp(r.r0, r.r1, 1 - k * k);
+      ctx.globalAlpha = k * 0.9;
+      ctx.strokeStyle = `rgb(${r.rgb})`;
+      ctx.lineWidth = r.width * (0.5 + 0.5 * k);
+      ctx.beginPath();
+      ctx.arc(r.x, r.y, rad, 0, TAU);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  function burst(x, y, n, o){
+    for (let i = 0; i < n; i++){
+      const a = rand(0, TAU);
+      const sp = rand(o.speedMin || 60, o.speedMax || 380);
+      const life = rand(o.lifeMin || 0.3, o.lifeMax || 0.75);
+      particles.push({
+        x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp,
+        life, max: life,
+        size: rand(o.sizeMin || 1.5, o.sizeMax || 4),
+        rgb: pick(o.colors), drag: o.drag || 2.4, grav: o.grav || 0
+      });
+    }
+  }
+
+  function updateParticles(dt){
+    for (let i = particles.length - 1; i >= 0; i--){
+      const p = particles[i];
+      p.life -= dt;
+      if (p.life <= 0){ particles.splice(i, 1); continue; }
+      p.vy += p.grav * dt;
+      const d = Math.exp(-p.drag * dt);
+      p.vx *= d; p.vy *= d;
+      p.x += p.vx * dt; p.y += p.vy * dt;
+    }
+  }
+
+  function drawParticles(){
+    if (!particles.length) return;
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    for (const p of particles){
+      const k = Math.max(0, p.life / p.max);
+      const r = p.size * (0.35 + 0.65 * k);
+      ctx.fillStyle = `rgb(${p.rgb})`;
+      ctx.globalAlpha = k * 0.2;
+      ctx.beginPath(); ctx.arc(p.x, p.y, r * 2.4, 0, TAU); ctx.fill();
+      ctx.globalAlpha = k;
+      ctx.beginPath(); ctx.arc(p.x, p.y, r, 0, TAU); ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  function addPopup(x, y, text, rgb, size){
+    popups.push({ x, y, text, rgb, size, life: 0.95, max: 0.95 });
+    if (popups.length > 16) popups.shift();
+  }
+
+  function updatePopups(dt){
+    for (let i = popups.length - 1; i >= 0; i--){
+      popups[i].life -= dt;
+      if (popups[i].life <= 0) popups.splice(i, 1);
+    }
+  }
+
+  function drawPopups(){
+    for (const p of popups){
+      const k = Math.max(0, p.life / p.max);       // 1 -> 0
+      const age = 1 - k;
+      const y = p.y - 58 * age - 8;
+      const pop = 1 + 0.35 * Math.exp(-age * 14);
+      ctx.save();
+      ctx.globalAlpha = clamp(k * 2.2, 0, 1);
+      ctx.translate(p.x, y);
+      ctx.scale(pop, pop);
+      ctx.font = `800 ${p.size}px ${FONT}`;
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.shadowColor = `rgb(${p.rgb})`; ctx.shadowBlur = 14;
+      ctx.fillStyle = `rgb(${p.rgb})`;
+      ctx.fillText(p.text, 0, 0);
+      ctx.shadowBlur = 0;
+      ctx.fillStyle = 'rgba(255,255,255,0.92)';
+      ctx.fillText(p.text, 0, 0);
+      ctx.restore();
+    }
+  }
+
+  // ======================================================================
+  //  КОРАБЛЬ
+  // ======================================================================
+  function makeShip(){
+    return {
+      x: W / 2, y: clamp(H * 0.64, 120, H - 110),
+      vx: 0, vy: 0, r: 13, angle: -Math.PI / 2,
+      invuln: 1.6, thAcc: 0, alive: true
+    };
+  }
+
+  function emitThruster(s){
+    const back = s.angle + Math.PI;
+    const bx = s.x + Math.cos(back) * 14, by = s.y + Math.sin(back) * 14;
+    const spread = rand(-0.35, 0.35);
+    const sp = rand(35, 120);
+    const life = rand(0.18, 0.42);
+    particles.push({
+      x: bx + rand(-2.5, 2.5), y: by + rand(-2.5, 2.5),
+      vx: s.vx * 0.18 + Math.cos(back + spread) * sp,
+      vy: s.vy * 0.18 + Math.sin(back + spread) * sp,
+      life, max: life, size: rand(1.5, 3.3),
+      rgb: pick(['95,246,255', '255,110,225', '160,130,255']),
+      drag: 3, grav: 0
+    });
+  }
+
+  function updateShip(dt){
+    const s = ship;
+    if (s.invuln > 0) s.invuln = Math.max(0, s.invuln - dt);
+
+    let ix = 0, iy = 0;
+    if (keys.has('ArrowLeft') || keys.has('KeyA')) ix -= 1;
+    if (keys.has('ArrowRight') || keys.has('KeyD')) ix += 1;
+    if (keys.has('ArrowUp') || keys.has('KeyW')) iy -= 1;
+    if (keys.has('ArrowDown') || keys.has('KeyS')) iy += 1;
+
+    if (ix || iy){
+      const l = Math.hypot(ix, iy);
+      ix /= l; iy /= l;
+      s.vx += ix * ACCEL * dt;
+      s.vy += iy * ACCEL * dt;
+      const drag = Math.exp(-DRAG * dt);
+      s.vx *= drag; s.vy *= drag;
+    } else if (pointer.active){
+      const dx = pointer.x - s.x, dy = pointer.y - s.y;
+      const d = Math.hypot(dx, dy);
+      if (d > 4){
+        const sp = Math.min(MAXV, d * 8.5);
+        const k = 1 - Math.exp(-11 * dt);
+        s.vx = lerp(s.vx, dx / d * sp, k);
+        s.vy = lerp(s.vy, dy / d * sp, k);
+      } else {
+        const df = Math.exp(-9 * dt);
+        s.vx *= df; s.vy *= df;
+      }
+    } else {
+      const drag = Math.exp(-DRAG * dt);
+      s.vx *= drag; s.vy *= drag;
+    }
+
+    let sp = Math.hypot(s.vx, s.vy);
+    if (sp > MAXV){ s.vx = s.vx / sp * MAXV; s.vy = s.vy / sp * MAXV; sp = MAXV; }
+
+    s.x += s.vx * dt;
+    s.y += s.vy * dt;
+
+    const m = s.r + 3;
+    if (s.x < m){ s.x = m; if (s.vx < 0) s.vx = -s.vx * 0.3; }
+    if (s.x > W - m){ s.x = W - m; if (s.vx > 0) s.vx = -s.vx * 0.3; }
+    if (s.y < m){ s.y = m; if (s.vy < 0) s.vy = -s.vy * 0.3; }
+    if (s.y > H - m){ s.y = H - m; if (s.vy > 0) s.vy = -s.vy * 0.3; }
+
+    const target = sp > 25 ? Math.atan2(s.vy, s.vx) : -Math.PI / 2;
+    const diff = Math.atan2(Math.sin(target - s.angle), Math.cos(target - s.angle));
+    s.angle += diff * (1 - Math.exp(-14 * dt));
+
+    if (state === STATE.PLAYING && sp > 60){
+      const lvl = clamp(sp / 360, 0, 1);
+      s.thAcc += dt * (14 + 70 * lvl);
+      while (s.thAcc >= 1){ s.thAcc -= 1; emitThruster(s); }
+    }
+  }
+
+  function drawShip(t){
+    const s = ship;
+    ctx.save();
+    ctx.translate(s.x, s.y);
+
+    if (s.invuln > 0 && state === STATE.PLAYING){
+      ctx.save();
+      ctx.rotate(t * 1.8);
+      ctx.strokeStyle = 'rgba(125,242,255,0.8)';
+      ctx.lineWidth = 1.6;
+      ctx.setLineDash([7, 6]);
+      ctx.shadowColor = '#5ff6ff'; ctx.shadowBlur = 12;
+      ctx.beginPath(); ctx.arc(0, 0, s.r + 12, 0, TAU); ctx.stroke();
+      ctx.restore();
+    }
+
+    ctx.globalAlpha = (s.invuln > 0 && state === STATE.PLAYING)
+      ? (0.55 + 0.45 * Math.abs(Math.sin(t * 22)))
+      : 1;
+
+    ctx.rotate(s.angle);
+
+    // пламя двигателя
+    const sp = Math.hypot(s.vx, s.vy);
+    const thrust = state === STATE.PLAYING ? clamp(sp / 300, 0, 1) : 0;
+    if (thrust > 0.05){
+      const fl = (12 + 24 * thrust) * rand(0.82, 1.16);
+      const fg = ctx.createLinearGradient(-11, 0, -12 - fl, 0);
+      fg.addColorStop(0, 'rgba(255,244,190,0.95)');
+      fg.addColorStop(0.35, 'rgba(255,110,220,0.85)');
+      fg.addColorStop(1, 'rgba(120,60,255,0)');
+      ctx.fillStyle = fg;
+      ctx.beginPath();
+      ctx.moveTo(-11, -5.5);
+      ctx.lineTo(-12 - fl, 0);
+      ctx.lineTo(-11, 5.5);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    // корпус
+    ctx.shadowColor = '#46eaff'; ctx.shadowBlur = 18;
+    const body = ctx.createLinearGradient(-14, 0, 20, 0);
+    body.addColorStop(0, '#101038');
+    body.addColorStop(0.55, '#1b3a7c');
+    body.addColorStop(1, '#9af6ff');
+    ctx.fillStyle = body;
+    ctx.beginPath();
+    ctx.moveTo(21, 0);
+    ctx.lineTo(-10, 11.5);
+    ctx.lineTo(-5, 0);
+    ctx.lineTo(-10, -11.5);
+    ctx.closePath();
+    ctx.fill();
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = '#7df7ff';
+    ctx.stroke();
+
+    // неоновые акценты
+    ctx.shadowColor = '#ff4fd8'; ctx.shadowBlur = 10;
+    ctx.strokeStyle = '#ff6fe0'; ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    ctx.moveTo(-7, 8.2); ctx.lineTo(4.5, 2.2);
+    ctx.moveTo(-7, -8.2); ctx.lineTo(4.5, -2.2);
+    ctx.stroke();
+
+    // кабина
+    ctx.shadowColor = '#ffffff'; ctx.shadowBlur = 12;
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath(); ctx.ellipse(5.5, 0, 4.4, 2.7, 0, 0, TAU); ctx.fill();
+
+    ctx.restore();
+  }
+
+  // ======================================================================
+  //  ЗВЁЗДЫ-СОБИРАШКИ
+  // ======================================================================
+  function starPath(c, r, points, inner){
+    c.beginPath();
+    const n = points * 2;
+    for (let i = 0; i < n; i++){
+      const rr = (i % 2 === 0) ? r : r * inner;
+      const a = (i / n) * TAU - Math.PI / 2;
+      const x = Math.cos(a) * rr, y = Math.sin(a) * rr;
+      if (i === 0) c.moveTo(x, y); else c.lineTo(x, y);
+    }
+    c.closePath();
+  }
+
+  function drawSparkle(x, y, r, gold, rot, pulse, t, alpha, lifeFrac){
+    const col = gold ? '#ffd75a' : '#6ff7ff';
+    const rgb = gold ? '255,215,90' : '95,246,255';
+    const pr = r * (1 + 0.09 * Math.sin(t * 5 + pulse));
+    ctx.save();
+    ctx.translate(x, y);
+    const a0 = ctx.globalAlpha * alpha;
+    ctx.globalAlpha = a0;
+
+    // ореол
+    const g = ctx.createRadialGradient(0, 0, 0, 0, 0, pr * 3.6);
+    g.addColorStop(0, `rgba(${rgb},0.55)`);
+    g.addColorStop(0.4, `rgba(${rgb},0.16)`);
+    g.addColorStop(1, `rgba(${rgb},0)`);
+    ctx.fillStyle = g;
+    ctx.beginPath(); ctx.arc(0, 0, pr * 3.6, 0, TAU); ctx.fill();
+
+    // таймер жизни золотой звезды
+    if (gold && lifeFrac !== undefined && lifeFrac < 1){
+      ctx.globalAlpha = a0 * 0.75;
+      ctx.strokeStyle = col;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(0, 0, pr * 2.35, -Math.PI / 2, -Math.PI / 2 + TAU * clamp(lifeFrac, 0, 1));
+      ctx.stroke();
+    }
+
+    ctx.rotate(rot + t * 0.7);
+    ctx.shadowColor = col; ctx.shadowBlur = 16;
+    ctx.fillStyle = col;
+    starPath(ctx, pr * 1.6, 4, 0.32); ctx.fill();
+
+    ctx.rotate(Math.PI / 4);
+    ctx.globalAlpha = a0 * 0.85;
+    starPath(ctx, pr * 0.88, 4, 0.36); ctx.fill();
+
+    ctx.globalAlpha = a0;
+    ctx.shadowColor = '#ffffff'; ctx.shadowBlur = 8;
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath(); ctx.arc(0, 0, pr * 0.34, 0, TAU); ctx.fill();
+
+    ctx.restore();
+  }
+
+  function spawnStar(initial){
+    const sideM = Math.min(52, W * 0.14);
+    const topM = Math.min(118, H * 0.25);
+    const botM = 54;
+    let x = W / 2, y = H / 2, ok = false;
+    for (let tries = 0; tries < 24 && !ok; tries++){
+      x = rand(sideM, Math.max(sideM + 12, W - sideM));
+      y = rand(topM, Math.max(topM + 12, H - botM));
+      ok = true;
+      if (ship && dist2(x, y, ship.x, ship.y) < 125 * 125) ok = false;
+      if (ok) for (const a of asteroids){ if (dist2(x, y, a.x, a.y) < (a.r + 52) * (a.r + 52)){ ok = false; break; } }
+      if (ok) for (const s of starsArr){ if (dist2(x, y, s.x, s.y) < 96 * 96){ ok = false; break; } }
+    }
+    const gold = !initial && elapsed > 6 && !starsArr.some(s => s.gold) && Math.random() < 0.17;
+    starsArr.push({
+      x, y, r: gold ? 15 : 11, gold,
+      rot: rand(0, TAU), spin: rand(-0.9, 0.9),
+      life: gold ? 7 : Infinity, maxLife: gold ? 7 : 1,
+      pulse: rand(0, TAU)
+    });
+  }
+
+  function updateStars(dt){
+    for (let i = starsArr.length - 1; i >= 0; i--){
+      const s = starsArr[i];
+      if (s.gold){
+        s.life -= dt;
+        if (s.life <= 0){
+          starsArr.splice(i, 1);
+          addRing(s.x, s.y, 6, 90, '255,215,90', 0.35, 2);
+          burst(s.x, s.y, 6, { colors: ['255,215,90'], speedMin: 30, speedMax: 110, sizeMin: 1.2, sizeMax: 2.4, lifeMin: 0.25, lifeMax: 0.5 });
+          continue;
+        }
+      }
+      const dx = ship.x - s.x, dy = ship.y - s.y;
+      const d = Math.hypot(dx, dy) || 1;
+      if (d < 140){
+        const pull = (1 - d / 140) * 760 * dt;
+        s.x += dx / d * pull;
+        s.y += dy / d * pull;
+      }
+      if (d < ship.r + s.r * 0.65 + 2) collectStar(s, i);
+    }
+  }
+
+  function collectStar(s, idx){
+    starsArr.splice(idx, 1);
+    combo = comboTimer > 0 ? combo + 1 : 1;
+    comboTimer = COMBO_WINDOW;
+    if (combo > maxCombo) maxCombo = combo;
+    const mult = Math.min(MAX_MULT, combo);
+    const pts = (s.gold ? 30 : 10) * mult;
+    score += pts;
+    starsCollected++;
+
+    addPopup(s.x, s.y, mult > 1 ? `+${pts}  ×${mult}` : `+${pts}`, s.gold ? '255,215,90' : '120,240,255', s.gold ? 24 : 19);
+    addRing(s.x, s.y, 6, s.gold ? 300 : 210, s.gold ? '255,215,90' : '95,246,255', 0.42, 2.5);
+    if (s.gold) addRing(s.x, s.y, 4, 390, '255,255,255', 0.5, 1.5);
+    burst(s.x, s.y, s.gold ? 28 : 15, {
+      colors: s.gold ? ['255,215,90', '255,255,255', '255,160,60'] : ['95,246,255', '255,255,255', '180,130,255'],
+      speedMin: 50, speedMax: s.gold ? 420 : 300, sizeMin: 1.3, sizeMax: 3.4, lifeMin: 0.25, lifeMax: 0.65
+    });
+    sfxCollect(combo, s.gold);
+  }
+
+  function drawStarsField(t){
+    for (const s of starsArr){
+      let a = 1;
+      if (s.gold && s.life < 2) a = 0.35 + 0.65 * Math.abs(Math.sin(t * 10 + s.pulse));
+      drawSparkle(s.x, s.y, s.r, s.gold, s.rot, s.pulse, t, a, s.gold ? s.life / s.maxLife : undefined);
+    }
+  }
+
+  // ======================================================================
+  //  АСТЕРОИДЫ
+  // ======================================================================
+  function spawnAsteroid(){
+    const p = clamp(elapsed / ROUND_TIME, 0, 1);
+    const m = 100;
+    const side = randInt(0, 3);
+    let x, y;
+    if (side === 0){ x = rand(-20, W + 20); y = -m; }
+    else if (side === 1){ x = W + m; y = rand(-20, H + 20); }
+    else if (side === 2){ x = rand(-20, W + 20); y = H + m; }
+    else { x = -m; y = rand(-20, H + 20); }
+
+    const tx = rand(W * 0.12, W * 0.88), ty = rand(H * 0.14, H * 0.86);
+    const ang = Math.atan2(ty - y, tx - x) + rand(-0.22, 0.22);
+    const speed = lerp(100, 225, p) * rand(0.82, 1.22);
+    let r = rand(15, 38) * lerp(0.92, 1.14, p);
+    if (Math.random() < 0.1 + 0.2 * p) r = rand(34, 50) * lerp(0.95, 1.1, p);
+
+    asteroids.push({
+      x, y, vx: Math.cos(ang) * speed, vy: Math.sin(ang) * speed,
+      r, angle: rand(0, TAU), spin: rand(-1.4, 1.4), pts: asteroidShape(r)
+    });
+  }
+
+  function circlePolyHit(cx, cy, cr, a){
+    const dx = cx - a.x, dy = cy - a.y;
+    const reach = a.r + cr;
+    if (dx * dx + dy * dy > reach * reach) return false;
+    const cos = Math.cos(a.angle), sin = Math.sin(a.angle);
+    const x = dx * cos + dy * sin;
+    const y = -dx * sin + dy * cos;
+    const pts = a.pts;
+    let inside = false;
+    for (let i = 0, j = pts.length - 1; i < pts.length; j = i++){
+      const xi = pts[i].x, yi = pts[i].y, xj = pts[j].x, yj = pts[j].y;
+      if (((yi > y) !== (yj > y)) && (x < (xj - xi) * (y - yi) / (yj - yi) + xi)) inside = !inside;
+      const ex = xj - xi, ey = yj - yi;
+      const len2 = ex * ex + ey * ey || 1;
+      let tt = ((x - xi) * ex + (y - yi) * ey) / len2;
+      tt = tt < 0 ? 0 : tt > 1 ? 1 : tt;
+      const qx = xi + tt * ex - x, qy = yi + tt * ey - y;
+      if (qx * qx + qy * qy < cr * cr) return true;
+    }
+    return inside;
+  }
+
+  function updateSpawns(dt){
+    const p = clamp(elapsed / ROUND_TIME, 0, 1);
+    spawnAstTimer -= dt;
+    if (spawnAstTimer <= 0 && asteroids.length < 26){
+      spawnAsteroid();
+      spawnAstTimer = lerp(1.15, 0.5, p) * rand(0.8, 1.2);
+    }
+    spawnStarTimer -= dt;
+    if (spawnStarTimer <= 0){
+      if (starsArr.length < 6) spawnStar(false);
+      spawnStarTimer = lerp(0.62, 0.42, p) * rand(0.85, 1.2);
+    }
+  }
+
+  function updateAsteroids(dt){
+    for (let i = asteroids.length - 1; i >= 0; i--){
+      const a = asteroids[i];
+      a.x += a.vx * dt; a.y += a.vy * dt; a.angle += a.spin * dt;
+      if (a.x < -190 || a.x > W + 190 || a.y < -190 || a.y > H + 190){ asteroids.splice(i, 1); continue; }
+      if (state === STATE.PLAYING && ship.invuln <= 0 && circlePolyHit(ship.x, ship.y, ship.r * 0.78, a)){
+        asteroids.splice(i, 1);
+        hitAsteroid(a);
+      }
+    }
+  }
+
+  function hitAsteroid(a){
+    lives--;
+    ship.invuln = 2.3;
+    shake = 20; flash = 1;
+    combo = 0; comboTimer = 0;
+
+    addRing(a.x, a.y, a.r * 0.5, 620, '255,90,130', 0.55, 3);
+    burst(a.x, a.y, 38, {
+      colors: ['255,100,120', '180,120,255', '255,210,160', '255,255,255'],
+      speedMin: 90, speedMax: 540, sizeMin: 1.6, sizeMax: 4.6, lifeMin: 0.35, lifeMax: 0.9
+    });
+
+    const dx = ship.x - a.x, dy = ship.y - a.y, d = Math.hypot(dx, dy) || 1;
+    ship.vx += dx / d * 420; ship.vy += dy / d * 420;
+
+    if (lives <= 0){
+      ship.alive = false;
+      burst(ship.x, ship.y, 80, {
+        colors: ['95,246,255', '255,110,225', '255,255,255', '255,200,90'],
+        speedMin: 80, speedMax: 620, sizeMin: 1.8, sizeMax: 5, lifeMin: 0.45, lifeMax: 1.25
+      });
+      addRing(ship.x, ship.y, 8, 520, '95,246,255', 0.6, 3.5);
+      addRing(ship.x, ship.y, 4, 340, '255,110,225', 0.45, 2);
+      shake = 30;
+      endGame('dead');
+      sfxDead();
+    } else {
+      sfxHit();
+    }
+  }
+
+  function drawAsteroid(a, alpha){
+    ctx.save();
+    ctx.translate(a.x, a.y);
+    ctx.rotate(a.angle);
+    ctx.globalAlpha = alpha === undefined ? 1 : alpha;
+    const pts = a.pts;
+    ctx.beginPath();
+    ctx.moveTo(pts[0].x, pts[0].y);
+    for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+    ctx.closePath();
+    const g = ctx.createLinearGradient(-a.r, -a.r, a.r, a.r);
+    g.addColorStop(0, 'rgba(100,64,176,0.78)');
+    g.addColorStop(0.5, 'rgba(36,24,80,0.92)');
+    g.addColorStop(1, 'rgba(11,8,28,0.96)');
+    ctx.fillStyle = g;
+    ctx.fill();
+    ctx.shadowColor = '#a35cff'; ctx.shadowBlur = 14;
+    ctx.strokeStyle = 'rgba(198,142,255,0.95)';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+    ctx.strokeStyle = 'rgba(190,150,255,0.22)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let i = 0; i < pts.length; i += 3){ ctx.moveTo(0, 0); ctx.lineTo(pts[i].x, pts[i].y); }
+    ctx.stroke();
+    ctx.strokeStyle = 'rgba(255,255,255,0.34)';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(pts[0].x, pts[0].y);
+    ctx.lineTo(pts[1].x, pts[1].y);
+    ctx.lineTo(pts[2].x, pts[2].y);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawAsteroids(){
+    for (const a of asteroids) drawAsteroid(a, 1);
+  }
+
+  function updateCombo(dt){
+    if (comboTimer > 0){
+      comboTimer -= dt;
+      if (comboTimer <= 0){ comboTimer = 0; combo = 0; }
+    }
+  }
+
+  // ======================================================================
+  //  СТАРТ / КОНЕЦ / МЕНЮ
+  // ======================================================================
+  function startGame(){
+    ensureAudio();
+    state = STATE.PLAYING;
+    paused = false;
+    timeLeft = ROUND_TIME; score = 0; lives = MAX_LIVES; elapsed = 0;
+    combo = 0; comboTimer = 0; maxCombo = 0; starsCollected = 0;
+    newRecord = false; endReason = ''; overTimer = 0; lastTickSecond = 61;
+    starsArr = []; asteroids = []; particles = []; popups = []; rings = [];
+    shake = 0; flash = 0;
+    pointer.active = false;
+    keys.clear();
+    ship = makeShip();
+    spawnAstTimer = 1.1; spawnStarTimer = 0.5;
+    for (let i = 0; i < 3; i++) spawnStar(true);
+    sfxStart();
+  }
+
+  function goMenu(){
+    state = STATE.MENU;
+    paused = false;
+    pointer.active = false;
+    starsArr = []; asteroids = []; particles = []; popups = []; rings = [];
+    ship = null; shake = 0; flash = 0;
+    keys.clear();
+  }
+
+  function endGame(reason){
+    if (state === STATE.OVER) return;
+    endReason = reason;
+    state = STATE.OVER;
+    paused = false;
+    overTimer = 0;
+    pointer.active = false;
+    keys.clear();
+    newRecord = score > best;
+    if (newRecord){ best = score; saveBest(best); }
+    if (reason === 'time'){
+      if (newRecord) sfxRecord(); else sfxTimeUp();
+    }
+    if (newRecord){
+      // золотые фонтаны в честь рекорда
+      const colors = ['255,215,90', '255,255,255', '110,246,255', '255,95,210', '160,130,255'];
+      for (let i = 0; i < 90; i++){
+        const left = i % 2 === 0;
+        const a = -Math.PI / 2 + (left ? rand(-0.55, 0.3) : rand(-0.3, 0.55));
+        const sp = rand(420, 980);
+        const life = rand(1.2, 2.2);
+        particles.push({
+          x: left ? 24 : W - 24, y: H + 12,
+          vx: Math.cos(a) * sp, vy: Math.sin(a) * sp,
+          life, max: life, size: rand(2, 5.2),
+          rgb: pick(colors), drag: 1.2, grav: 640
+        });
+      }
+    }
+  }
+
+  // ======================================================================
+  //  КНОПКИ
+  // ======================================================================
+  function addButton(id, x, y, w, h){ uiButtons.push({ id, x, y, w, h }); }
+
+  function hitButton(x, y){
+    for (let i = uiButtons.length - 1; i >= 0; i--){
+      const b = uiButtons[i];
+      if (x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) return b.id;
+    }
+    return null;
+  }
+
+  function drawNeonButton(id, x, y, w, h, label, primary){
+    if (primary === undefined) primary = true;
+    const r = h / 2;
+    ctx.save();
+    if (primary){
+      ctx.shadowColor = 'rgba(90,90,255,0.85)'; ctx.shadowBlur = 28;
+      const g = ctx.createLinearGradient(x, y, x + w, y + h);
+      g.addColorStop(0, '#11a9e2');
+      g.addColorStop(0.52, '#5a4bff');
+      g.addColorStop(1, '#e031b8');
+      roundRect(ctx, x, y, w, h, r);
+      ctx.fillStyle = g;
+      ctx.fill();
+      ctx.shadowBlur = 0;
+      roundRect(ctx, x, y, w, h, r);
+      ctx.lineWidth = 1.5;
+      ctx.strokeStyle = 'rgba(255,255,255,0.6)';
+      ctx.stroke();
+      // блик сверху
+      const hl = ctx.createLinearGradient(0, y, 0, y + h * 0.55);
+      hl.addColorStop(0, 'rgba(255,255,255,0.28)');
+      hl.addColorStop(1, 'rgba(255,255,255,0)');
+      roundRect(ctx, x + 3, y + 2, w - 6, h * 0.52, r);
+      ctx.fillStyle = hl;
+      ctx.fill();
+    } else {
+      roundRect(ctx, x, y, w, h, r);
+      ctx.fillStyle = 'rgba(255,255,255,0.05)';
+      ctx.fill();
+      ctx.lineWidth = 1.4;
+      ctx.strokeStyle = 'rgba(160,190,255,0.4)';
+      ctx.stroke();
+    }
+
+    ctx.font = `${primary ? 800 : 700} ${Math.round(h * (primary ? 0.36 : 0.4))}px ${FONT}`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = primary ? '#ffffff' : 'rgba(208,224,255,0.92)';
+    if (primary){ ctx.shadowColor = 'rgba(5,5,40,0.5)'; ctx.shadowBlur = 6; }
+    ctx.fillText(label, x + w / 2, y + h / 2 + 1);
+    ctx.restore();
+    addButton(id, x, y, w, h);
+  }
+
+  // ======================================================================
+  //  HUD
+  // ======================================================================
+  function heartPath(c){
+    c.beginPath();
+    c.moveTo(0, 8);
+    c.bezierCurveTo(-15, -2, -9, -15, 0, -6.5);
+    c.bezierCurveTo(9, -15, 15, -2, 0, 8);
+    c.closePath();
+  }
+
+  function drawHeart(x, y, s, filled){
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(s / 20, s / 20);
+    heartPath(ctx);
+    if (filled){
+      ctx.shadowColor = '#ff2e7a'; ctx.shadowBlur = 10;
+      ctx.fillStyle = '#ff4f8b';
+      ctx.fill();
+      ctx.shadowBlur = 0;
+      ctx.lineWidth = 1.6;
+      ctx.strokeStyle = '#ffa3c4';
+      ctx.stroke();
+    } else {
+      ctx.lineWidth = 1.6;
+      ctx.strokeStyle = 'rgba(255,79,139,0.32)';
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  function fmtTime(sec){
+    const s = Math.max(0, Math.ceil(sec));
+    return '0:' + String(s).padStart(2, '0');
+  }
+
+  function drawHUD(t){
+    const u = clamp(Math.min(W / 760, H / 620), 0.72, 1.15);
+
+    // затемнение под HUD
+    const g = ctx.createLinearGradient(0, 0, 0, 104 * u);
+    g.addColorStop(0, 'rgba(4,2,16,0.72)');
+    g.addColorStop(1, 'rgba(4,2,16,0)');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, W, 104 * u);
+
+    ctx.save();
+    ctx.textBaseline = 'alphabetic';
+
+    // --- жизни (слева)
+    const hs = 22 * u;
+    ctx.textAlign = 'left';
+    ctx.font = `700 ${10.5 * u}px ${FONT}`;
+    ctx.fillStyle = 'rgba(200,215,255,0.55)';
+    drawTracked('ЖИЗНИ', 22 * u, 19 * u, 1.6 * u, 'left');
+    for (let i = 0; i < MAX_LIVES; i++){
+      drawHeart(22 * u + hs * 0.55 + i * (hs + 6 * u), 36 * u, hs, i < lives);
+    }
+
+    // --- таймер (центр)
+    const secs = Math.max(0, Math.ceil(timeLeft));
+    const low = secs <= 10 && state === STATE.PLAYING;
+    const pulse = low ? 1 + 0.07 * Math.sin(t * 10) : 1;
+    ctx.save();
+    ctx.translate(W / 2, 43 * u);
+    ctx.scale(pulse, pulse);
+    ctx.textAlign = 'center';
+    ctx.font = `800 ${34 * u}px ${FONT}`;
+    ctx.shadowColor = low ? '#ff3d7f' : '#59f0ff';
+    ctx.shadowBlur = 16;
+    ctx.fillStyle = low ? '#ff82b0' : '#ffffff';
+    ctx.fillText(fmtTime(timeLeft), 0, 0);
+    ctx.restore();
+
+    // полоса времени
+    const bw = Math.min(210 * u, W * 0.4), bh = 5 * u;
+    const bx = W / 2 - bw / 2, by = 52 * u;
+    roundRect(ctx, bx, by, bw, bh, bh / 2);
+    ctx.fillStyle = 'rgba(255,255,255,0.14)';
+    ctx.fill();
+    const frac = clamp(timeLeft / ROUND_TIME, 0, 1);
+    if (frac > 0){
+      const bg = ctx.createLinearGradient(bx, 0, bx + bw, 0);
+      if (low){ bg.addColorStop(0, '#ff3d7f'); bg.addColorStop(1, '#ffb14d'); }
+      else { bg.addColorStop(0, '#5ff6ff'); bg.addColorStop(1, '#ff5fd2'); }
+      roundRect(ctx, bx, by, Math.max(bh, bw * frac), bh, bh / 2);
+      ctx.fillStyle = bg;
+      ctx.shadowColor = low ? '#ff3d7f' : '#5ff6ff';
+      ctx.shadowBlur = 10;
+      ctx.fill();
+      ctx.shadowBlur = 0;
+    }
+
+    // --- комбо (под таймером)
+    if (combo >= 2 && comboTimer > 0 && state === STATE.PLAYING){
+      const cy = 82 * u;
+      ctx.textAlign = 'center';
+      ctx.font = `800 ${15 * u}px ${FONT}`;
+      ctx.shadowColor = '#ffb84d'; ctx.shadowBlur = 12;
+      ctx.fillStyle = '#ffd75a';
+      ctx.fillText(`КОМБО ×${Math.min(MAX_MULT, combo)}`, W / 2, cy);
+      ctx.shadowBlur = 0;
+      const cw = 64 * u, ch = 3 * u;
+      roundRect(ctx, W / 2 - cw / 2, cy + 5 * u, cw, ch, ch / 2);
+      ctx.fillStyle = 'rgba(255,215,90,0.2)';
+      ctx.fill();
+      roundRect(ctx, W / 2 - cw / 2, cy + 5 * u, Math.max(ch, cw * clamp(comboTimer / COMBO_WINDOW, 0, 1)), ch, ch / 2);
+      ctx.fillStyle = '#ffd75a';
+      ctx.fill();
+    }
+
+    // --- счёт (справа)
+    const rx = W - 20 * u;
+    ctx.textAlign = 'right';
+    ctx.font = `700 ${10.5 * u}px ${FONT}`;
+    ctx.fillStyle = 'rgba(200,215,255,0.55)';
+    drawTracked('СЧЁТ', rx, 19 * u, 1.6 * u, 'right');
+    ctx.font = `800 ${30 * u}px ${FONT}`;
+    ctx.shadowColor = '#59f0ff'; ctx.shadowBlur = 14;
+    ctx.fillStyle = '#ffffff';
+    ctx.fillText(String(score), rx, 47 * u);
+    ctx.shadowBlur = 0;
+
+    const liveBest = Math.max(best, score);
+    const recNow = score > best;
+    ctx.font = `700 ${11 * u}px ${FONT}`;
+    ctx.fillStyle = recNow ? '#ffd75a' : 'rgba(200,215,255,0.6)';
+    drawTracked(`РЕКОРД ${liveBest}`, rx, 65 * u, 0.8 * u, 'right');
+
+    // индикатор выключенного звука
+    if (muted){
+      ctx.font = `700 ${10.5 * u}px ${FONT}`;
+      ctx.fillStyle = 'rgba(255,160,180,0.7)';
+      drawTracked('ЗВУК ВЫКЛ (M)', rx, H - 14, 0.8 * u, 'right');
+    }
+
+    ctx.restore();
+  }
+
+  // ======================================================================
+  //  ЭКРАНЫ
+  // ======================================================================
+  function drawAttract(t){
+    for (const a of attractAsteroids) drawAsteroid(a, a.alpha);
+    for (const s of attractStars) drawSparkle(s.x, s.y, s.r, s.gold, s.rot + t * s.spin * 0.4, s.pulse, t, s.alpha);
+  }
+
+  function drawMenu(t){
+    const cx = W / 2;
+    const big = clamp(Math.min(W * 0.2, H * 0.175), 46, 140);
+    const small = big * 0.42;
+    const cy = H * 0.5;
+    const compact = H < 480;
+
+    // лёгкая вуаль для контраста
+    const veil = ctx.createLinearGradient(0, 0, 0, H);
+    veil.addColorStop(0, 'rgba(5,2,18,0.25)');
+    veil.addColorStop(0.5, 'rgba(5,2,18,0.52)');
+    veil.addColorStop(1, 'rgba(5,2,18,0.4)');
+    ctx.fillStyle = veil;
+    ctx.fillRect(0, 0, W, H);
+
+    ctx.save();
+    ctx.textBaseline = 'alphabetic';
+    ctx.textAlign = 'center';
+
+    // КОСМИЧЕСКАЯ
+    ctx.font = `800 ${small}px ${FONT}`;
+    ctx.fillStyle = '#a9f4ff';
+    ctx.shadowColor = '#3fd6ff'; ctx.shadowBlur = 16;
+    drawTracked('КОСМИЧЕСКАЯ', cx, cy - big * 0.72, small * 0.3);
+    ctx.shadowBlur = 0;
+
+    // ОХОТА
+    const bigY = cy + big * 0.2;
+    const grad = ctx.createLinearGradient(cx - big * 2.1, 0, cx + big * 2.1, 0);
+    grad.addColorStop(0, '#74f8ff');
+    grad.addColorStop(0.45, '#b48cff');
+    grad.addColorStop(0.8, '#ff5fd2');
+    grad.addColorStop(1, '#ffb14d');
+    ctx.font = `900 ${big}px ${FONT}`;
+    ctx.fillStyle = grad;
+    ctx.shadowColor = '#8a4dff'; ctx.shadowBlur = 38;
+    drawTracked('ОХОТА', cx, bigY, big * 0.07);
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = grad;
+    drawTracked('ОХОТА', cx, bigY, big * 0.07);
+
+    // подзаголовок
+    const subSize = clamp(big * 0.19, 12.5, 19);
+    ctx.font = `600 ${subSize}px ${FONT}`;
+    ctx.fillStyle = 'rgba(215,228,255,0.9)';
+    ctx.shadowColor = 'rgba(0,0,0,0.6)'; ctx.shadowBlur = 8;
+    const subLines = W < 560 ? ['Собирай звёзды.', 'Уворачивайся от астероидов.'] : ['Собирай звёзды. Уворачивайся от астероидов.'];
+    let y = bigY + Math.max(30, big * 0.34);
+    for (const line of subLines){
+      ctx.fillText(line, cx, y);
+      y += subSize * 1.32;
+    }
+    y -= subSize * 1.32;
+    ctx.shadowBlur = 0;
+
+    // фишки
+    const showChips = !compact;
+    if (showChips){
+      y += Math.max(30, subSize * 1.9);
+      const cs = clamp(big * 0.15, 10.5, 15);
+      ctx.font = `700 ${cs}px ${FONT}`;
+      ctx.fillStyle = 'rgba(255,215,90,0.95)';
+      ctx.shadowColor = 'rgba(255,180,60,0.8)'; ctx.shadowBlur = 10;
+      const rec = best > 0 ? `РЕКОРД ${best}` : 'НОВЫЙ РЕКОРД';
+      ctx.fillText(`3 ЖИЗНИ   •   60 СЕКУНД   •   ${rec}`, cx, y);
+      ctx.shadowBlur = 0;
+    }
+
+    // кнопка
+    const twoHintLines = !isTouch && W < 700;
+    const hintsTop = H - (twoHintLines ? 44 : 26);
+    const subHint = !compact && !isTouch;
+    const bw = clamp(W * 0.5, 228, 320);
+    const bh = clamp(H * 0.085, 50, 64);
+    let btnY = y + (showChips ? 26 : 24);
+    const limitBottom = hintsTop - (subHint ? 34 : 12);
+    if (btnY + bh > limitBottom) btnY = limitBottom - bh;
+    drawNeonButton('start', cx - bw / 2, btnY, bw, bh, 'ИГРАТЬ');
+
+    if (showChips && best > 0){
+      // рекорд уже показан в строке фишек
+    }
+
+    if (subHint){
+      ctx.font = `600 ${clamp(W / 90, 11, 13)}px ${FONT}`;
+      ctx.fillStyle = 'rgba(190,205,240,0.72)';
+      ctx.fillText('ПРОБЕЛ или клик — старт', cx, btnY + bh + 23);
+    }
+
+    // подсказки внизу
+    const hs = clamp(W / 95, 10.5, 13.5);
+    ctx.font = `600 ${hs}px ${FONT}`;
+    ctx.fillStyle = 'rgba(160,180,225,0.68)';
+    if (isTouch){
+      ctx.fillText('Веди палец по экрану — корабль летит за ним', cx, H - 22);
+    } else if (W >= 700){
+      ctx.fillText('← ↑ ↓ → / WASD — движение   •   зажми мышь — вести корабль   •   P — пауза   •   M — звук', cx, H - 20);
+    } else {
+      ctx.fillText('← ↑ ↓ → / WASD   •   мышь: зажми и веди', cx, H - 40);
+      ctx.fillText('P — пауза   •   M — звук', cx, H - 20);
+    }
+
+    ctx.restore();
+  }
+
+  function drawPause(t){
+    ctx.fillStyle = 'rgba(4,2,16,0.74)';
+    ctx.fillRect(0, 0, W, H);
+    const cx = W / 2, cy = H / 2;
+    const os = clamp(Math.min(W / 420, H / 640), 0.75, 1.1);
+
+    ctx.save();
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'alphabetic';
+    ctx.font = `900 ${54 * os}px ${FONT}`;
+    ctx.fillStyle = '#d8f7ff';
+    ctx.shadowColor = '#4fd8ff'; ctx.shadowBlur = 26;
+    drawTracked('ПАУЗА', cx, cy - 62 * os, 8 * os);
+    ctx.shadowBlur = 0;
+
+    ctx.font = `600 ${14 * os}px ${FONT}`;
+    ctx.fillStyle = 'rgba(200,215,245,0.75)';
+    ctx.fillText('Корабль ждёт твоего возвращения', cx, cy - 28 * os);
+
+    const bw = 280 * os, bh = 54 * os;
+    drawNeonButton('resume', cx - bw / 2, cy + 2 * os, bw, bh, 'ПРОДОЛЖИТЬ');
+    drawNeonButton('menu', cx - 110 * os, cy + 70 * os, 220 * os, 40 * os, 'В МЕНЮ', false);
+
+    ctx.font = `600 ${12 * os}px ${FONT}`;
+    ctx.fillStyle = 'rgba(160,180,225,0.6)';
+    ctx.fillText(isTouch ? 'Коснись экрана, чтобы продолжить' : 'P или ESC — продолжить', cx, cy + 140 * os);
+    ctx.restore();
+  }
+
+  function drawOver(t){
+    const os = clamp(Math.min(W / 420, H / 620), 0.66, 1.05);
+    const pw = Math.min(440 * os, W - 24);
+    const ph = 436 * os;
+    const px = (W - pw) / 2;
+    const py = Math.max(8, (H - ph) / 2);
+    const cx = W / 2;
+
+    const appear = clamp(overTimer / 0.26, 0, 1);
+    const ease = 1 - Math.pow(1 - appear, 3);
+
+    ctx.save();
+    ctx.fillStyle = `rgba(3,2,14,${0.64 * ease})`;
+    ctx.fillRect(0, 0, W, H);
+
+    ctx.globalAlpha = ease;
+    const pivotY = py + ph / 2;
+    ctx.translate(cx, pivotY);
+    ctx.scale(0.92 + 0.08 * ease, 0.92 + 0.08 * ease);
+    ctx.translate(-cx, -pivotY);
+
+    // панель
+    roundRect(ctx, px, py, pw, ph, 24 * os);
+    ctx.fillStyle = 'rgba(12,8,40,0.93)';
+    ctx.shadowColor = newRecord ? 'rgba(255,200,70,0.6)' : 'rgba(110,90,255,0.6)';
+    ctx.shadowBlur = 36;
+    ctx.fill();
+    ctx.shadowBlur = 0;
+    const border = ctx.createLinearGradient(px, py, px + pw, py + ph);
+    if (newRecord){
+      border.addColorStop(0, 'rgba(255,215,90,0.95)');
+      border.addColorStop(1, 'rgba(255,120,200,0.8)');
+    } else {
+      border.addColorStop(0, 'rgba(110,240,255,0.85)');
+      border.addColorStop(1, 'rgba(255,95,210,0.85)');
+    }
+    roundRect(ctx, px, py, pw, ph, 24 * os);
+    ctx.lineWidth = 1.8;
+    ctx.strokeStyle = border;
+    ctx.stroke();
+
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'alphabetic';
+
+    // заголовок
+    const dead = endReason === 'dead';
+    ctx.font = `800 ${23 * os}px ${FONT}`;
+    ctx.fillStyle = dead ? '#ff8fae' : '#9af6ff';
+    ctx.shadowColor = dead ? '#ff2e7a' : '#2fd6ff';
+    ctx.shadowBlur = 18;
+    drawTracked(dead ? 'КОРАБЛЬ РАЗБИТ!' : 'ВРЕМЯ ВЫШЛО!', cx, py + 52 * os, 2 * os);
+    ctx.shadowBlur = 0;
+
+    // подпись счёта
+    ctx.font = `700 ${10.5 * os}px ${FONT}`;
+    ctx.fillStyle = 'rgba(200,215,255,0.6)';
+    drawTracked('СЧЁТ', cx, py + 86 * os, 2.5 * os);
+
+    // счёт
+    const sg = ctx.createLinearGradient(cx - 90 * os, 0, cx + 90 * os, 0);
+    sg.addColorStop(0, '#9af6ff');
+    sg.addColorStop(0.5, '#ffffff');
+    sg.addColorStop(1, '#ff9be6');
+    ctx.font = `900 ${62 * os}px ${FONT}`;
+    ctx.fillStyle = sg;
+    ctx.shadowColor = '#5a7bff'; ctx.shadowBlur = 24;
+    ctx.fillText(String(score), cx, py + 148 * os);
+    ctx.shadowBlur = 0;
+
+    // рекорд
+    if (newRecord){
+      const pk = 1 + 0.045 * Math.sin(t * 6);
+      ctx.save();
+      ctx.translate(cx, py + 180 * os);
+      ctx.scale(pk, pk);
+      ctx.font = `800 ${15.5 * os}px ${FONT}`;
+      ctx.fillStyle = '#ffd75a';
+      ctx.shadowColor = '#ffb43d'; ctx.shadowBlur = 16;
+      drawTracked('★ НОВЫЙ РЕКОРД! ★', 0, 0, 1.5 * os);
+      ctx.restore();
+      ctx.shadowBlur = 0;
+    } else {
+      ctx.font = `700 ${14.5 * os}px ${FONT}`;
+      ctx.fillStyle = 'rgba(255,215,90,0.85)';
+      ctx.shadowColor = 'rgba(255,180,60,0.6)'; ctx.shadowBlur = 10;
+      ctx.fillText(`Рекорд: ${best}`, cx, py + 180 * os);
+      ctx.shadowBlur = 0;
+    }
+
+    // статистика
+    const statY = py + 220 * os, labY = py + 238 * os;
+    const lx = cx - pw * 0.2, rx2 = cx + pw * 0.2;
+    ctx.font = `800 ${24 * os}px ${FONT}`;
+    ctx.fillStyle = '#ffffff';
+    ctx.fillText(String(starsCollected), lx, statY);
+    ctx.fillStyle = '#ffd75a';
+    ctx.fillText(`×${maxCombo}`, rx2, statY);
+    ctx.font = `700 ${10 * os}px ${FONT}`;
+    ctx.fillStyle = 'rgba(200,215,255,0.55)';
+    drawTracked('ЗВЁЗД СОБРАНО', lx, labY, 1 * os);
+    drawTracked('МАКС. КОМБО', rx2, labY, 1 * os);
+    ctx.strokeStyle = 'rgba(255,255,255,0.12)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(cx, statY - 22 * os); ctx.lineTo(cx, labY + 3 * os);
+    ctx.stroke();
+
+    // кнопки
+    const bw = pw - 56 * os, bh = 52 * os, bx = px + 28 * os, by = py + 266 * os;
+    drawNeonButton('restart', bx, by, bw, bh, 'ИГРАТЬ СНОВА');
+    const sw = 170 * os, sh = 38 * os;
+    drawNeonButton('menu', cx - sw / 2, by + bh + 13 * os, sw, sh, 'В МЕНЮ', false);
+
+    // нижняя подсказка
+    ctx.font = `600 ${10.5 * os}px ${FONT}`;
+    ctx.fillStyle = 'rgba(165,185,230,0.55)';
+    ctx.textAlign = 'center';
+    const hint = isTouch ? 'Нажми, чтобы сыграть ещё раз' : 'ПРОБЕЛ — ЕЩЁ РАЗ   •   ESC — В МЕНЮ';
+    drawTracked(hint, cx, py + ph - 20 * os, 0.6 * os);
+
+    ctx.restore();
+  }
+
+  // ======================================================================
+  //  ОТРИСОВКА КАДРА
+  // ======================================================================
+  function render(t){
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    uiButtons.length = 0;
+
+    drawBackground(t);
+
+    const shx = (Math.random() * 2 - 1) * shake;
+    const shy = (Math.random() * 2 - 1) * shake;
+
+    ctx.save();
+    ctx.translate(shx, shy);
+
+    if (state === STATE.MENU){
+      drawAttract(t);
+    } else {
+      drawStarsField(t);
+      drawAsteroids();
+      drawRings();
+      drawParticles();
+      if (ship && ship.alive) drawShip(t);
+      drawPopups();
+    }
+    ctx.restore();
+
+    // виньетка
+    if (vignette){
+      ctx.fillStyle = vignette;
+      ctx.fillRect(0, 0, W, H);
+    }
+    // красная вспышка при уроне
+    if (flash > 0.01 && hitVig){
+      ctx.save();
+      ctx.globalAlpha = clamp(flash, 0, 1);
+      ctx.fillStyle = hitVig;
+      ctx.fillRect(0, 0, W, H);
+      ctx.restore();
+    }
+
+    if (state === STATE.PLAYING || state === STATE.OVER) drawHUD(t);
+    if (state === STATE.MENU) drawMenu(t);
+    if (state === STATE.OVER && overTimer > 0.1) drawOver(t);
+    if (paused && state === STATE.PLAYING) drawPause(t);
+  }
+
+  // ======================================================================
+  //  ОБНОВЛЕНИЕ
+  // ======================================================================
+  function update(dt){
+    // дрейф фоновых звёзд
+    for (const s of bgStars){
+      s.x -= s.depth * 9 * dt;
+      s.y += s.depth * 5 * dt;
+      if (s.x < -2) s.x += W + 4;
+      else if (s.x > W + 2) s.x -= W + 4;
+      if (s.y > H + 2) s.y -= H + 4;
+      else if (s.y < -2) s.y += H + 4;
+    }
+
+    shake *= Math.exp(-7.5 * dt); if (shake < 0.05) shake = 0;
+    flash *= Math.exp(-4.2 * dt); if (flash < 0.01) flash = 0;
+
+    updateParticles(dt);
+    updateRings(dt);
+    updatePopups(dt);
+
+    if (state === STATE.MENU){
+      updateAttract(dt);
+      return;
+    }
+
+    if (state === STATE.PLAYING && !paused){
+      elapsed += dt;
+      timeLeft -= dt;
+
+      const sec = Math.max(0, Math.ceil(timeLeft));
+      if (sec <= 5 && sec > 0 && sec !== lastTickSecond){
+        lastTickSecond = sec;
+        sfxTick(sec);
+      }
+
+      if (timeLeft <= 0){
+        timeLeft = 0;
+        endGame('time');
+      } else {
+        updateShip(dt);
+        if (state === STATE.PLAYING){
+          updateStars(dt);
+          updateSpawns(dt);
+          updateAsteroids(dt);
+          updateCombo(dt);
+        }
+        if (particles.length > 700) particles.splice(0, particles.length - 700);
+      }
+    } else if (state === STATE.OVER){
+      overTimer += dt;
+      for (const a of asteroids){
+        a.x += a.vx * dt * 0.35;
+        a.y += a.vy * dt * 0.35;
+        a.angle += a.spin * dt * 0.35;
+      }
+    }
+  }
+
+  // ======================================================================
+  //  ВВОД
+  // ======================================================================
+  function applyResize(){
+    resize();
+  }
+
+  function resize(){
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
+    W = Math.max(200, window.innerWidth || 800);
+    H = Math.max(200, window.innerHeight || 600);
+    canvas.width = Math.max(1, Math.round(W * DPR));
+    canvas.height = Math.max(1, Math.round(H * DPR));
+    canvas.style.width = W + 'px';
+    canvas.style.height = H + 'px';
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+
+    bgGrad = ctx.createLinearGradient(0, 0, 0, H);
+    bgGrad.addColorStop(0, '#07031a');
+    bgGrad.addColorStop(0.45, '#0b0628');
+    bgGrad.addColorStop(1, '#050214');
+
+    const cx = W / 2, cy = H / 2;
+    vignette = ctx.createRadialGradient(cx, cy, Math.min(W, H) * 0.34, cx, cy, Math.max(W, H) * 0.72);
+    vignette.addColorStop(0, 'rgba(0,0,0,0)');
+    vignette.addColorStop(1, 'rgba(0,0,0,0.52)');
+
+    hitVig = ctx.createRadialGradient(cx, cy, Math.min(W, H) * 0.25, cx, cy, Math.max(W, H) * 0.78);
+    hitVig.addColorStop(0, 'rgba(255,40,100,0)');
+    hitVig.addColorStop(1, 'rgba(255,40,100,0.55)');
+
+    makeBackdrop();
+    makeAttract();
+    if (ship){
+      ship.x = clamp(ship.x, 20, W - 20);
+      ship.y = clamp(ship.y, 20, H - 20);
+    }
+  }
+
+  window.addEventListener('resize', applyResize);
+  window.addEventListener('orientationchange', () => setTimeout(applyResize, 120));
+
+  window.addEventListener('keydown', (e) => {
+    ensureAudio();
+    if (e.code === 'ArrowUp' || e.code === 'ArrowDown' || e.code === 'ArrowLeft' || e.code === 'ArrowRight' || e.code === 'Space'){
+      e.preventDefault();
+    }
+    if (e.repeat) return;
+
+    if (e.code === 'Space' || e.code === 'Enter'){
+      if (state === STATE.MENU){ startGame(); return; }
+      if (state === STATE.OVER){ if (overTimer > 0.35) startGame(); return; }
+      if (state === STATE.PLAYING && paused){ paused = false; return; }
+    }
+    if (e.code === 'KeyP'){
+      if (state === STATE.PLAYING) paused = !paused;
+    } else if (e.code === 'Escape'){
+      if (state === STATE.PLAYING) paused = !paused;
+      else if (state === STATE.OVER && overTimer > 0.25) goMenu();
+    } else if (e.code === 'KeyM'){
+      toggleMute();
+    }
+
+    keys.add(e.code);
+  });
+
+  window.addEventListener('keyup', (e) => { keys.delete(e.code); });
+
+  function onPointerDown(e){
+    ensureAudio();
+    const x = e.clientX, y = e.clientY;
+
+    if (state === STATE.MENU){
+      startGame();
+      return;
+    }
+    if (state === STATE.OVER){
+      if (overTimer < 0.3) return;
+      const b = hitButton(x, y);
+      if (b === 'menu'){ goMenu(); return; }
+      startGame();
+      return;
+    }
+    // PLAYING
+    if (paused){
+      const b = hitButton(x, y);
+      if (b === 'menu') goMenu();
+      else paused = false;
+      return;
+    }
+    pointer.active = true;
+    pointer.x = x; pointer.y = y;
+  }
+
+  canvas.addEventListener('pointerdown', onPointerDown);
+  window.addEventListener('pointermove', (e) => {
+    if (pointer.active){ pointer.x = e.clientX; pointer.y = e.clientY; }
+  });
+  window.addEventListener('pointerup', () => { pointer.active = false; });
+  window.addEventListener('pointercancel', () => { pointer.active = false; });
+  canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+
+  window.addEventListener('blur', () => {
+    keys.clear();
+    pointer.active = false;
+    if (state === STATE.PLAYING && !paused) paused = true;
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden){
+      keys.clear();
+      pointer.active = false;
+      if (state === STATE.PLAYING && !paused) paused = true;
+    }
+  });
+
+  // ======================================================================
+  //  ИГРОВОЙ ЦИКЛ
+  // ======================================================================
+  let lastFrame = performance.now();
+
+  function frame(now){
+    let dt = (now - lastFrame) / 1000;
+    lastFrame = now;
+    if (!(dt > 0)) dt = 0;
+    if (dt > 0.05) dt = 0.05;
+
+    update(dt);
+    render(now / 1000);
+    requestAnimationFrame(frame);
+  }
+
+  // старт
+  resize();
+  requestAnimationFrame((now) => {
+    lastFrame = now;
+    render(now / 1000);
+    requestAnimationFrame(frame);
+  });
+
+  // Небольшой отладочный доступ (не мешает игре)
+  window.__spaceHunt = {
+    start: startGame,
+    state: () => ({ state, paused, score, lives, timeLeft, best, elapsed }),
+    setTime: (v) => { timeLeft = v; }
+  };
+})();
+</script>
+</body>
+</html>
